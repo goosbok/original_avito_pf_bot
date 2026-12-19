@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import math
 import io
@@ -31,7 +32,7 @@ from design import (
     sheet_complete, user_not_in_base,
 )
 from keyboards.inline_keyboards import (
-    orders_kb, admin_back_kb, gsheets_url, magic_kb,
+    orders_kb, admin_back_kb, gsheets_period_kb, gsheets_url, magic_kb,
     show_admin_order_by_index,
     magic_general_kb, magic_referals_kb, refill_ref_kb,
     money_by_years, money_by_month, months_names,
@@ -57,6 +58,10 @@ from utils.test_auto_format import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class GSheetsExport(StatesGroup):
+    days = State()
 
 
 class Order(StatesGroup):
@@ -292,33 +297,78 @@ async def order_work_start(message: types.Message, state: FSMContext):
     await state.finish()
 
 
-@dp.callback_query_handler(text="gsheets")
-async def gsheets(call: types.CallbackQuery, state: FSMContext):
+async def _generate_gsheets_report(chat_id: int, days: int | None):
     from utils.googlesheets import create_sheet
-    chat_id = call.message.chat.id
 
-    try:
-        await call.message.delete()
-    except:
-        logger.debug("could not delete message")
-
+    period = "все время" if days is None else f"{days} {get_days_suffix(days)}"
+    report_period = period if days is None else f"последние {period}"
     STICKER = get_setting('wait_sticker')
-    msg = await bot.send_message(chat_id=chat_id, text="⏳ Идет генерация отчета.")
+    msg = await bot.send_message(
+        chat_id=chat_id,
+        text=f"⏳ Идет генерация отчета: {period}."
+    )
     stick = await bot.send_sticker(chat_id=chat_id, sticker=STICKER) if STICKER else None
 
     try:
-        sheet_url = create_sheet()
-        await bot.send_message(chat_id=chat_id, text=sheet_complete, reply_markup=gsheets_url(sheet_url))
-    except Exception as e:
-        logger.exception('googlesheets: failed to create sheet')
+        sheet_url = await asyncio.to_thread(create_sheet, days)
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"{sheet_complete}\nПериод: {report_period}.",
+            reply_markup=gsheets_url(sheet_url)
+        )
+    except Exception:
+        logger.exception('googlesheets: failed to create sheet for %s days', days)
         await bot.send_message(chat_id=chat_id, text="⚠️ Ошибка при генерации отчета!")
     finally:
         try:
             await bot.delete_message(chat_id=chat_id, message_id=msg.message_id)
             if stick:
                 await bot.delete_message(chat_id=chat_id, message_id=stick.message_id)
-        except:
-            pass
+        except Exception:
+            logger.debug("could not delete progress messages")
+
+
+@dp.callback_query_handler(text="gsheets", state="*")
+async def gsheets(call: types.CallbackQuery, state: FSMContext):
+    await state.finish()
+    await call.message.answer(
+        "⚙️ За какой период выгрузить заказы?\n"
+        "Введите количество дней числом (0 — за все время) "
+        "или выберите вариант ниже.",
+        reply_markup=gsheets_period_kb()
+    )
+    await state.set_state(GSheetsExport.days)
+    try:
+        await call.message.delete()
+    except Exception:
+        logger.debug("could not delete message")
+
+
+@dp.callback_query_handler(text="gsheets_days_default", state=GSheetsExport.days)
+async def gsheets_default(call: types.CallbackQuery, state: FSMContext):
+    await state.finish()
+    try:
+        await call.message.delete()
+    except Exception:
+        logger.debug("could not delete message")
+    await _generate_gsheets_report(call.message.chat.id, days=3)
+
+
+@dp.message_handler(state=GSheetsExport.days)
+async def gsheets_custom_days(message: types.Message, state: FSMContext):
+    try:
+        days = int((message.text or '').strip())
+        if days < 0:
+            raise ValueError
+    except ValueError:
+        await message.answer(
+            "⚠️ Введите целое число дней не меньше нуля "
+            "(0 — за все время), например 3 или 7."
+        )
+        return
+
+    await state.finish()
+    await _generate_gsheets_report(message.chat.id, days=days or None)
 
 
 @dp.callback_query_handler(text_startswith="orders_", state="*")

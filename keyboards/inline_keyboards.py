@@ -907,6 +907,23 @@ def magic_kb():
         )
     )
     return keyboard
+def gsheets_period_kb():
+    keyboard = InlineKeyboardMarkup()
+    keyboard.add(
+        InlineKeyboardButton(
+            text="Последние 3 дня",
+            callback_data="gsheets_days_default"
+        )
+    )
+    keyboard.add(
+        InlineKeyboardButton(
+            text=main_menu,
+            callback_data="to_admin_menu"
+        )
+    )
+    return keyboard
+
+
 def gsheets_url(URL):
     keyboard = InlineKeyboardMarkup()
     keyboard.row(

@@ -1,5 +1,6 @@
 """Экспорт 'Все заказы' джойнит orders + order_links (Спек §6.1, §7.1)."""
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from services.db import connect
@@ -7,14 +8,15 @@ from services.order_links import create_links
 from utils.dates import now_iso
 
 
-def _seed_order_with_links(tmp_db, urls, status="paid", link_status="in_work"):
+def _seed_order_with_links(tmp_db, urls, status="paid", link_status="in_work",
+                           order_date=None):
     with sqlite3.connect(tmp_db) as con:
         con.execute("INSERT OR IGNORE INTO users(id, balance, user_name) "
                     "VALUES (1, 0, 'user1')")
         cur = con.execute(
             "INSERT INTO orders(user_id, price, position_name, status, date, contacts, user_name) "
             "VALUES (1, 100, '3/100', ?, ?, 0, 'user1')",
-            (status, now_iso()),
+            (status, order_date or now_iso()),
         )
         order_id = int(cur.lastrowid)
         con.commit()
@@ -93,3 +95,64 @@ def test_create_sheet_uses_joined_rows(tmp_db):
     assert url == "https://example.test/sheet"
     links_col = captured["columns"][3]  # 4-я колонка — Ссылки (см. порядок)
     assert "a" in links_col and "b" in links_col
+
+
+def test_get_orders_with_links_batch_filters_by_date_from(tmp_db):
+    from utils.sqlite3 import get_orders_with_links_batch
+
+    _seed_order_with_links(
+        tmp_db, urls=["old"], order_date="2026-12-01T09:00:00+00:00"
+    )
+    recent_id = _seed_order_with_links(
+        tmp_db, urls=["recent"], order_date="2026-12-18T09:00:00+00:00"
+    )
+
+    rows = get_orders_with_links_batch(
+        limit=100, offset=0, date_from="2026-12-10T00:00:00+00:00"
+    )
+
+    assert [row["order_id"] for row in rows] == [recent_id]
+    assert rows[0]["url"] == "recent"
+
+
+def test_get_orders_with_links_batch_filters_legacy_msk_dates(tmp_db):
+    from utils.sqlite3 import get_orders_with_links_batch
+
+    _seed_order_with_links(
+        tmp_db, urls=["old"], order_date="17.12.2026 12:00:00"
+    )
+    recent_id = _seed_order_with_links(
+        tmp_db, urls=["recent"], order_date="18.12.2026 12:00:00"
+    )
+
+    rows = get_orders_with_links_batch(
+        limit=100, offset=0, date_from="2026-12-18T08:00:00+00:00"
+    )
+
+    assert [row["order_id"] for row in rows] == [recent_id]
+    assert rows[0]["url"] == "recent"
+
+
+def test_create_sheet_defaults_to_last_three_days(tmp_db):
+    from utils import googlesheets as gs
+
+    recent_id = _seed_order_with_links(tmp_db, urls=["recent"])
+    old_date = (datetime.now(timezone.utc) - timedelta(days=4)).isoformat()
+    _seed_order_with_links(tmp_db, urls=["old"], order_date=old_date)
+
+    captured = {}
+
+    def _fake_write(tab, sid, cols, widths):
+        captured["columns"] = cols
+        return "https://example.test/sheet"
+
+    with patch("utils.googlesheets._init", return_value=None), \
+         patch("utils.googlesheets._require_target", return_value=None), \
+         patch("utils.googlesheets._get_or_create_tab", return_value=1), \
+         patch("utils.googlesheets.get_report_exclude", return_value=[]), \
+         patch("utils.googlesheets._write_tab", side_effect=_fake_write):
+        gs.create_sheet()
+
+    order_ids = captured["columns"][0]
+    assert recent_id in order_ids
+    assert len(order_ids) == 2

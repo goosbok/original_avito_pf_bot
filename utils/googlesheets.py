@@ -22,7 +22,7 @@ from oauth2client.service_account import ServiceAccountCredentials
 from utils.dates import format_display
 from utils.sqlite3 import all_users, get_user, all_refills, get_report_exclude, get_orders_batch
 from data.config import services, GSHEETS_TARGET_SHEET_ID
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 CREDENTIALS_FILE = 'utils/google-creds.json'
 
@@ -270,18 +270,27 @@ def _resolve_user_scope(user_id):
     return magic_user, scope
 
 
-def create_sheet():
-    """Полный отчёт по всем заказам, лист 'Все заказы'.
+def create_sheet(days=3):
+    """Отчёт по заказам за последние `days` дней, лист 'Все заказы'.
 
-    Новая схема: одна строка на ссылку (JOIN orders+order_links).
-    Колонки: №, id, username, Ссылка, Статус ссылки, Mode, Дедлайн,
-    Контакты, Дней/ПФ, Цена, Статус заказа, Дата.
+    `days=None` выгружает всю историю. Одна строка на ссылку
+    (JOIN orders+order_links). Колонки: №, id, username, Ссылка,
+    Статус ссылки, Mode, Дедлайн, Старт, Контакты, Дней/ПФ, Итого,
+    Статус заказа, Дата.
     """
+    if days is not None and days < 1:
+        raise ValueError("days must be a positive integer or None")
+
     _init()
     _require_target()
     sheet_id = _get_or_create_tab(TAB_ALL_ORDERS)
 
     excludes = get_report_exclude()
+    date_from = None
+    if days is not None:
+        date_from = (
+            datetime.now(timezone.utc) - timedelta(days=days)
+        ).isoformat()
 
     no = ['№']
     ids = ['id']
@@ -301,7 +310,9 @@ def create_sheet():
     DB_BATCH_SIZE = 1000
     db_offset = 0
     while True:
-        batch = get_orders_with_links_batch(limit=DB_BATCH_SIZE, offset=db_offset)
+        batch = get_orders_with_links_batch(
+            limit=DB_BATCH_SIZE, offset=db_offset, date_from=date_from
+        )
         if not batch:
             break
         for row in batch:
@@ -342,8 +353,8 @@ def create_sheet():
          start, contacts, position, prices, status, dates],
         column_widths,
     )
-    logger.info("gsheets: 'Все заказы' updated, %d rows, url=%s",
-                len(no) - 1, url)
+    logger.info("gsheets: 'Все заказы' updated, %d rows, days=%s, url=%s",
+                len(no) - 1, days, url)
     return url
 
 

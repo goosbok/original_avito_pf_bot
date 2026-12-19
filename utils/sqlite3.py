@@ -568,13 +568,16 @@ def get_orders_batch(limit=1000, offset=0):
         return con.execute(sql, (limit, offset)).fetchall()
 
 
-def get_orders_with_links_batch(limit=1000, offset=0):
+def get_orders_with_links_batch(limit=1000, offset=0, date_from=None):
     """JOIN orders + order_links, по строке на ссылку. Спек §7.1.
 
     user_name берётся из users (live), а не из snapshot в orders — последний
     в новом unpaid→paid flow (services.orders.create_unpaid) пишется NULL.
     COALESCE с o.user_name — фоллбэк для случая, когда users-строки нет
     (удалённый юзер), сохраняет исторический snapshot.
+
+    date_from — ISO-дата в UTC. Старые даты dd.mm.yyyy считаются московскими,
+    как и в utils.dates.format_display.
     """
     with sqlite3.connect(path_db) as con:
         con.row_factory = dict_factory
@@ -589,10 +592,21 @@ def get_orders_with_links_batch(limit=1000, offset=0):
             "FROM orders o "
             "JOIN order_links ol ON ol.order_id = o.increment "
             "LEFT JOIN users u ON u.id = o.user_id "
-            "ORDER BY o.increment DESC, ol.id "
-            "LIMIT ? OFFSET ?"
         )
-        return con.execute(sql, (limit, offset)).fetchall()
+        params = []
+        if date_from is not None:
+            sql += (
+                "WHERE CASE "
+                "WHEN o.date GLOB '[0-9][0-9].[0-9][0-9].[0-9][0-9][0-9]*' "
+                "THEN datetime("
+                "substr(o.date, 7, 4) || '-' || substr(o.date, 4, 2) || '-' || "
+                "substr(o.date, 1, 2) || substr(o.date, 11), '-3 hours') "
+                "ELSE datetime(o.date) END >= datetime(?) "
+            )
+            params.append(date_from)
+        sql += "ORDER BY o.increment DESC, ol.id LIMIT ? OFFSET ?"
+        params.extend((limit, offset))
+        return con.execute(sql, params).fetchall()
 
 
 def get_pending_manual_links_due_today():
